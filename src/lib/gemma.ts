@@ -24,10 +24,18 @@ const OLLAMA_BASE_URL =
   process.env.OLLAMA_BASE_URL ?? "http://127.0.0.1:11434";
 // Text coaching can stay on E4B; ASR prefers gemma4:12b.
 const OLLAMA_MODEL = process.env.OLLAMA_MODEL ?? "gemma4:latest";
+// OLLAMA_ASR_MODEL is a *preferred* hint, not a hard requirement — if it (or
+// any of these hardcoded fallbacks) isn't actually pulled in Ollama, we
+// auto-detect whatever gemma* model IS installed at request time. See
+// resolveAsrModelCandidates() below.
 const OLLAMA_ASR_MODEL =
   process.env.OLLAMA_ASR_MODEL ?? "gemma4:12b";
-const ASR_MODEL_CANDIDATES = [
-  ...new Set([OLLAMA_ASR_MODEL, "gemma4:12b"].filter(Boolean)),
+const STATIC_ASR_MODEL_CANDIDATES = [
+  ...new Set(
+    [OLLAMA_ASR_MODEL, "gemma4:12b", OLLAMA_MODEL, "gemma4:latest", "gemma4:e4b"].filter(
+      Boolean,
+    ),
+  ),
 ];
 const GOOGLE_API_KEY =
   process.env.GOOGLE_API_KEY ?? process.env.GEMINI_API_KEY ?? "";
@@ -108,6 +116,110 @@ function extractJson(raw: string): unknown {
     if (!match) throw new Error("Model response was not valid JSON");
     return JSON.parse(match[0]);
   }
+}
+
+// --- ASR model availability / fallback --------------------------------
+//
+// Ollama's /api/tags tells us what's actually pulled locally. We use it to
+// filter STATIC_ASR_MODEL_CANDIDATES down to models that exist, and — if
+// none of our preferred names are installed — auto-pick any gemma* model
+// that is. Cached briefly so a multi-chunk transcription doesn't re-query
+// Ollama on every chunk. If /api/tags itself is unreachable, we fail open
+// to the original hardcoded candidate list so local dev flows never break.
+const OLLAMA_TAGS_CACHE_TTL_MS = 15_000;
+const OLLAMA_TAGS_TIMEOUT_MS = 3_000;
+
+let ollamaTagsCache: { timestamp: number; models: string[] | null } | null =
+  null;
+
+async function getInstalledOllamaModels(): Promise<string[] | null> {
+  const now = Date.now();
+  if (
+    ollamaTagsCache &&
+    now - ollamaTagsCache.timestamp < OLLAMA_TAGS_CACHE_TTL_MS
+  ) {
+    return ollamaTagsCache.models;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), OLLAMA_TAGS_TIMEOUT_MS);
+  try {
+    const response = await fetch(`${OLLAMA_BASE_URL}/api/tags`, {
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      throw new Error(`Ollama /api/tags returned ${response.status}`);
+    }
+    const data = (await response.json()) as {
+      models?: Array<{ name?: string; model?: string }>;
+    };
+    const names = (data.models ?? [])
+      .map((m) => m.name ?? m.model)
+      .filter((n): n is string => Boolean(n));
+    ollamaTagsCache = { timestamp: now, models: names };
+    return names;
+  } catch (error) {
+    console.warn(
+      "[gemma-asr] could not reach Ollama /api/tags to check installed models — using hardcoded candidate list:",
+      error instanceof Error ? error.message : error,
+    );
+    // Don't cache the failure for the full TTL — allow a quick re-check
+    // on the next request rather than being stuck failing open for 15s.
+    ollamaTagsCache = null;
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function isGemmaModelName(name: string): boolean {
+  return /^gemma/i.test(name);
+}
+
+/** Rough size heuristic (e.g. "gemma4:12b" -> 12) so bigger/likely-more-capable models sort first. */
+function extractParamBillions(name: string): number {
+  const match = name.match(/(\d+(?:\.\d+)?)\s*b\b/i);
+  return match ? parseFloat(match[1]) : 0;
+}
+
+async function resolveAsrModelCandidates(): Promise<string[]> {
+  const installed = await getInstalledOllamaModels();
+  if (installed === null) {
+    // Ollama unreachable — preserve prior behavior rather than failing.
+    return STATIC_ASR_MODEL_CANDIDATES;
+  }
+
+  const installedSet = new Set(installed);
+  const preferredAvailable = STATIC_ASR_MODEL_CANDIDATES.filter((m) =>
+    installedSet.has(m),
+  );
+
+  if (preferredAvailable.length > 0) {
+    if (!installedSet.has(OLLAMA_ASR_MODEL)) {
+      console.info(
+        `[gemma-asr] ${OLLAMA_ASR_MODEL} not available locally, falling back to ${preferredAvailable[0]}`,
+      );
+    }
+    return preferredAvailable;
+  }
+
+  // None of the preferred names are pulled — auto-detect any gemma* model,
+  // preferring larger/likely-more-capable ones first.
+  const gemmaModels = installed
+    .filter(isGemmaModelName)
+    .sort((a, b) => extractParamBillions(b) - extractParamBillions(a));
+
+  if (gemmaModels.length > 0) {
+    console.info(
+      `[gemma-asr] ${OLLAMA_ASR_MODEL} not available locally, falling back to ${gemmaModels[0]} (auto-detected installed gemma models: ${gemmaModels.join(", ")})`,
+    );
+    return gemmaModels;
+  }
+
+  console.warn(
+    `[gemma-asr] ${OLLAMA_ASR_MODEL} not available locally and no gemma* models were found among installed models (${installed.join(", ") || "none"}). Falling back to the hardcoded candidate list; pull a gemma4 model in Ollama (e.g. \`ollama pull gemma4:12b\`) for reliable transcription.`,
+  );
+  return STATIC_ASR_MODEL_CANDIDATES;
 }
 
 async function ollamaChat(body: Record<string, unknown>): Promise<string> {
@@ -211,8 +323,9 @@ async function transcribeWithOllama(wav: Buffer): Promise<string> {
   const durationSeconds = (wav.length - 44) / 32000;
   // ~3 tokens/word, ~2.5 words/sec speech → generous budget
   const fullPredict = Math.min(1200, Math.max(256, Math.ceil(durationSeconds * 12)));
+  const modelCandidates = await resolveAsrModelCandidates();
 
-  for (const model of ASR_MODEL_CANDIDATES) {
+  for (const model of modelCandidates) {
     try {
       const candidates: string[] = [];
 
@@ -483,14 +596,16 @@ export async function evaluateSpeechWithGemma(params: {
   }
 }
 
-export function getModelConfig() {
+export async function getModelConfig() {
+  const resolvedAsrCandidates = await resolveAsrModelCandidates();
   return {
     inferenceMode: INFERENCE_MODE,
     local: {
       baseUrl: OLLAMA_BASE_URL,
       coachModel: OLLAMA_MODEL,
       asrModel: OLLAMA_ASR_MODEL,
-      asrCandidates: ASR_MODEL_CANDIDATES,
+      asrCandidates: STATIC_ASR_MODEL_CANDIDATES,
+      asrCandidatesResolved: resolvedAsrCandidates,
     },
     cloud: {
       configured: Boolean(GOOGLE_API_KEY),

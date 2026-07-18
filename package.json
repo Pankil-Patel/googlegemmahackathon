@@ -10,6 +10,7 @@
     "seed": "tsx scripts/seed-demo.ts",
     "prepare-demo": "tsx scripts/prepare-demo.ts",
     "verify": "tsx scripts/verify-all.ts",
+    "verify:asr-fallback": "tsx scripts/verify-asr-fallback.ts",
     "test": "tsx scripts/verify-all.ts"
   },
   "dependencies": {

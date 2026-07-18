@@ -5,7 +5,7 @@ import { listSessions } from "@/lib/db";
 export const runtime = "nodejs";
 
 export async function GET() {
-  const config = getModelConfig();
+  const config = await getModelConfig();
   let ollamaOk = false;
   let ollamaError: string | null = null;
 
